@@ -10,7 +10,10 @@ from fedreg.provider.schemas_extended import (
 )
 from fedreg.service.enum import NetworkServiceName, ServiceType
 from keystoneauth1.exceptions.catalog import EndpointNotFound
+from keystoneauth1.exceptions.connection import ConnectFailure, ConnectTimeout
 from pytest_cases import case, parametrize_with_cases
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from src.models.provider import Limits, PrivateNetProxy
 from src.providers.openstack import OpenstackData
@@ -213,3 +216,47 @@ def test_retrieve_network_service_default_net(
     mock_networks.assert_called_once_with(
         proxy=openstack_item.project_conf.private_net_proxy, tags=[]
     )
+
+
+class CaseNetworkConnException:
+    def case_connect_failure(self) -> ConnectFailure:
+        return ConnectFailure()
+
+    def case_connect_timeout(self) -> ConnectTimeout:
+        return ConnectTimeout()
+
+    def case_requests_connection_error(self) -> RequestsConnectionError:
+        return RequestsConnectionError(
+            MaxRetryError(
+                None,
+                "https://neutron.example:42109/v2.0/networks?status=active",
+                NewConnectionError(None, "Failed to establish a new connection"),
+            )
+        )
+
+    def case_new_connection_error(self) -> NewConnectionError:
+        return NewConnectionError(None, "Failed to establish a new connection")
+
+
+@parametrize_with_cases("exception", cases=CaseNetworkConnException)
+@patch("src.providers.openstack.OpenstackData.get_network_quotas")
+@patch("src.providers.openstack.OpenstackData.get_networks")
+@patch("src.providers.openstack.Connection")
+def test_network_connection_error_skips_only_network_service(
+    mock_conn: Mock,
+    mock_networks: Mock,
+    mock_network_quotas: Mock,
+    exception: Exception,
+    openstack_item: OpenstackData,
+) -> None:
+    """A refused network endpoint must not abort block storage or compute data."""
+    mock_conn.network.get_endpoint.return_value = random_url()
+    type(mock_conn).current_project_id = PropertyMock(
+        return_value=openstack_item.project_conf.id
+    )
+    mock_networks.side_effect = exception
+    openstack_item.conn = mock_conn
+
+    assert openstack_item.get_network_service() is None
+    assert openstack_item.error
+    mock_network_quotas.assert_not_called()
