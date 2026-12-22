@@ -37,6 +37,8 @@ from openstack.connection import Connection
 from openstack.exceptions import ForbiddenException, HttpException
 from openstack.image.v2.image import Image
 from requests import Response
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.exceptions import NewConnectionError
 
 from src.models.identity_provider import Issuer
 from src.models.provider import PrivateNetProxy
@@ -514,39 +516,54 @@ class OpenstackData:
         if not endpoint:
             return None
 
-        network_service = NetworkServiceCreateExtended(
-            endpoint=endpoint, name=NetworkServiceName.OPENSTACK_NEUTRON
-        )
-        network_service.networks = self.get_networks(
-            proxy=self.project_conf.private_net_proxy,
-            tags=self.provider_conf.network_tags,
-        )
-        # If only one private network or only one public network, set it as default
-        # Set default network when user specifies it in the configuration file
-        tot_pub_nets = len(
-            [x for x in network_service.networks if x.is_router_external]
-        )
-        tot_priv_nets = len(
-            [x for x in network_service.networks if not x.is_router_external]
-        )
-        for network in network_service.networks:
-            is_unique = (network.is_router_external and tot_pub_nets == 1) or (
-                not network.is_router_external and tot_priv_nets == 1
+        try:
+            network_service = NetworkServiceCreateExtended(
+                endpoint=endpoint, name=NetworkServiceName.OPENSTACK_NEUTRON
             )
-            network.is_default = self.is_default_network(
-                network=network,
-                default_private_net=self.project_conf.default_private_net,
-                default_public_net=self.project_conf.default_public_net,
-                is_unique=is_unique,
+            network_service.networks = self.get_networks(
+                proxy=self.project_conf.private_net_proxy,
+                tags=self.provider_conf.network_tags,
             )
-        network_service.quotas = [*self.get_network_quotas()]
-        if self.project_conf.per_user_limits.network:
-            network_service.quotas.append(
-                NetworkQuotaCreateExtended(
-                    **self.project_conf.per_user_limits.network.dict(exclude_none=True),
-                    project=self.conn.current_project_id,
+            # If only one private network or only one public network, set it as default
+            # Set default network when user specifies it in the configuration file
+            tot_pub_nets = len(
+                [x for x in network_service.networks if x.is_router_external]
+            )
+            tot_priv_nets = len(
+                [x for x in network_service.networks if not x.is_router_external]
+            )
+            for network in network_service.networks:
+                is_unique = (network.is_router_external and tot_pub_nets == 1) or (
+                    not network.is_router_external and tot_priv_nets == 1
                 )
+                network.is_default = self.is_default_network(
+                    network=network,
+                    default_private_net=self.project_conf.default_private_net,
+                    default_public_net=self.project_conf.default_public_net,
+                    is_unique=is_unique,
+                )
+            network_service.quotas = [*self.get_network_quotas()]
+            if self.project_conf.per_user_limits.network:
+                network_service.quotas.append(
+                    NetworkQuotaCreateExtended(
+                        **self.project_conf.per_user_limits.network.dict(
+                            exclude_none=True
+                        ),
+                        project=self.conn.current_project_id,
+                    )
+                )
+        except (
+            ConnectFailure,
+            ConnectTimeout,
+            RequestsConnectionError,
+            NewConnectionError,
+        ) as e:
+            self.error = True
+            self.logger.error(e)
+            self.logger.error(
+                "Unable to retrieve the network service. Skipping service"
             )
+            return None
         return network_service
 
     def get_object_store_service(self) -> ObjectStoreServiceCreateExtended | None:
